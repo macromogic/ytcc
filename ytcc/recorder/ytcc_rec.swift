@@ -2,6 +2,11 @@
 //
 //   ytcc-rec detect
 //       Print JSON listing the processes currently using a microphone.
+//   ytcc-rec watch [--heartbeat FILE --idle-timeout SECONDS]
+//       Print the same JSON once, then again on its own line whenever it
+//       changes, driven by Core Audio property listeners instead of polling.
+//       Exits when stdout closes, the parent exits, this binary is replaced,
+//       or FILE (touched by the reader) is older than SECONDS.
 //   ytcc-rec record --mic FILE --system FILE [--echo-cancel]
 //       Record the microphone and all system audio output to two files until
 //       SIGINT or SIGTERM. System audio comes from a Core Audio process tap
@@ -60,9 +65,12 @@ func readString(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector
 
 // MARK: - detect
 
-func detect() throws {
+let systemObject = AudioObjectID(kAudioObjectSystemObject)
+
+/// `{"inputs": [{"bundle_id", "pid"}]}` for the processes using a microphone, as JSON.
+func inputsJSON() throws -> Data {
     var inputs: [[String: Any]] = []
-    for process in try readArray(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) {
+    for process in try readArray(systemObject, kAudioHardwarePropertyProcessObjectList) {
         let running = (try? readValue(process, kAudioProcessPropertyIsRunningInput, UInt32(0))) ?? 0
         guard running != 0 else { continue }
         let pid = (try? readValue(process, kAudioProcessPropertyPID, pid_t(0))) ?? 0
@@ -72,9 +80,97 @@ func detect() throws {
             "bundle_id": readString(process, kAudioProcessPropertyBundleID) ?? "",
         ])
     }
-    let data = try JSONSerialization.data(withJSONObject: ["inputs": inputs], options: [.sortedKeys])
+    inputs.sort { ($0["pid"] as! pid_t) < ($1["pid"] as! pid_t) }
+    return try JSONSerialization.data(withJSONObject: ["inputs": inputs], options: [.sortedKeys])
+}
+
+func printLine(_ data: Data) {
     FileHandle.standardOutput.write(data)
     FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+}
+
+func detect() throws {
+    printLine(try inputsJSON())
+}
+
+// MARK: - watch
+
+/// Every new process connecting to coreaudiod costs it ~0.3 s of CPU (client
+/// setup, HAL plugins, TCC checks), so polling `detect` every few seconds kept
+/// it busy all day. One long-lived client with property listeners costs
+/// nothing while nothing changes. Everything runs on the main queue.
+final class Watcher: @unchecked Sendable {
+    private var watched = Set<AudioObjectID>()
+    private var last: Data?
+    private var scheduled = false
+    private lazy var listener: AudioObjectPropertyListenerBlock = { [unowned self] _, _ in self.changed() }
+
+    func start() throws {
+        var addr = address(kAudioHardwarePropertyProcessObjectList)
+        try check(AudioObjectAddPropertyListenerBlock(systemObject, &addr, .main, listener), "watch process list")
+        try refresh()
+        emit()
+    }
+
+    /// Listen to "is using input" on processes that appeared since the last call.
+    private func refresh() throws {
+        let processes = Set(try readArray(systemObject, kAudioHardwarePropertyProcessObjectList))
+        var addr = address(kAudioProcessPropertyIsRunningInput)
+        for process in processes.subtracting(watched) {
+            // A process may be gone already; the list listener catches up.
+            if AudioObjectAddPropertyListenerBlock(process, &addr, .main, listener) == noErr {
+                watched.insert(process)
+            }
+        }
+        watched.formIntersection(processes)  // removed objects take their listeners with them
+    }
+
+    /// Coalesce bursts of notifications (a call starting touches several properties).
+    private func changed() {
+        guard !scheduled else { return }
+        scheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+            scheduled = false
+            try? refresh()
+            emit()
+        }
+    }
+
+    private func emit() {
+        guard let data = try? inputsJSON(), data != last else { return }
+        last = data
+        printLine(data)  // SIGPIPE ends the process once the reader has gone
+    }
+}
+
+func watch(heartbeat: String?, idleTimeout: TimeInterval) throws -> Never {
+    let watcher = Watcher()
+    try watcher.start()
+
+    // Housekeeping once a minute; Core Audio does the actual watching.
+    let parent = getppid()
+    let binary = Bundle.main.executablePath ?? CommandLine.arguments[0]
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(10))
+    timer.setEventHandler {
+        if getppid() != parent { exit(0) }  // parent died
+        if !FileManager.default.fileExists(atPath: binary) { exit(0) }  // rebuilt; a newer one takes over
+        if let heartbeat, idleTimeout > 0 {
+            let touched = (try? FileManager.default.attributesOfItem(atPath: heartbeat)[.modificationDate]) as? Date
+            if Date().timeIntervalSince(touched ?? .distantPast) > idleTimeout { exit(0) }  // nobody reads it
+        }
+    }
+    timer.resume()
+
+    var sources: [DispatchSourceSignal] = []
+    for sig in [SIGINT, SIGTERM] {
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+        source.setEventHandler { exit(0) }
+        source.resume()
+        sources.append(source)
+    }
+    withExtendedLifetime((watcher, timer, sources)) { dispatchMain() }
 }
 
 // MARK: - record
@@ -343,7 +439,8 @@ func log(_ message: String) {
 }
 
 func usage() -> Never {
-    log("usage: ytcc-rec detect | ytcc-rec record --mic FILE --system FILE [--echo-cancel]")
+    log("usage: ytcc-rec detect | ytcc-rec watch [--heartbeat FILE --idle-timeout SECONDS]"
+        + " | ytcc-rec record --mic FILE --system FILE [--echo-cancel]")
     exit(2)
 }
 
@@ -352,6 +449,19 @@ do {
     switch args.first {
     case "detect":
         try detect()
+    case "watch":
+        var heartbeat: String?, idleTimeout: TimeInterval = 0
+        var rest = args.dropFirst().makeIterator()
+        while let arg = rest.next() {
+            switch arg {
+            case "--heartbeat": heartbeat = rest.next()
+            case "--idle-timeout":
+                guard let value = rest.next().flatMap(TimeInterval.init) else { usage() }
+                idleTimeout = value
+            default: usage()
+            }
+        }
+        try watch(heartbeat: heartbeat, idleTimeout: idleTimeout)
     case "record":
         var mic: String?, system: String?, echoCancel = false
         var rest = args.dropFirst().makeIterator()

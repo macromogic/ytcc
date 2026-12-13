@@ -80,6 +80,11 @@ def default_meetings_dir() -> Path:
 
 
 STATE_FILE = _state_home() / "recording.json"
+# Written by `ytcc record watch`: detect()'s result, kept current. Readers
+# touch WATCH_HEARTBEAT so the watcher knows someone still cares.
+WATCH_FILE = _state_home() / "detect.json"
+WATCH_HEARTBEAT = _state_home() / "detect.heartbeat"
+WATCH_LOCK = _state_home() / "watch.lock"
 PRIVACY_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 
 
@@ -98,8 +103,8 @@ def helper() -> Path:
     if swiftc is None:
         raise RecorderError("swiftc not found; install the Xcode Command Line Tools (xcode-select --install).")
     binary.parent.mkdir(parents=True, exist_ok=True)
-    # Another process may be building at the same time (Raycast runs
-    # `ytcc record detect` every 10 s): build into a file of our own, and
+    # Another process may be building at the same time (Raycast starts
+    # `ytcc record detect` and `watch`): build into a file of our own, and
     # remove other versions' binaries and abandoned builds, never a build in progress
     for old in binary.parent.glob("ytcc-rec-*"):
         if old.suffix == ".tmp":
@@ -171,14 +176,52 @@ def detect() -> dict:
     if result.returncode != 0:
         raise RecorderError(result.stderr.strip())
     rec = current()
+    apps = _meeting_apps(json.loads(result.stdout)["inputs"], rec)
+    return {"meeting": bool(apps), "apps": apps, "recording": bool(rec and _alive(rec.pid))}
+
+
+def _meeting_apps(inputs: list[dict], rec: Recording | None) -> list[dict]:
     apps = []
-    for entry in json.loads(result.stdout)["inputs"]:
+    for entry in inputs:
         bundle = entry["bundle_id"]
         if bundle.startswith(IGNORED_APPS) or (rec and entry["pid"] == rec.pid):
             continue
         name = next((n for prefix, n in MEETING_APPS.items() if bundle.startswith(prefix)), None)
         apps.append({"bundle_id": bundle, "pid": entry["pid"], "name": name or bundle or f"pid {entry['pid']}"})
-    return {"meeting": bool(apps), "apps": apps, "recording": bool(rec and _alive(rec.pid))}
+    return apps
+
+
+def watch(idle_timeout: int = 0) -> None:
+    """Keep WATCH_FILE current until the helper exits; returns at once if a watcher is running.
+
+    WATCH_FILE holds `{"pid", "meeting", "apps"}` (detect() without
+    "recording"), rewritten only when the apps change. With idle_timeout, the
+    watcher exits once WATCH_HEARTBEAT is that many seconds old.
+    """
+    import fcntl
+
+    WATCH_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    lock = WATCH_LOCK.open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    cmd = [str(helper()), "watch"]
+    if idle_timeout:
+        WATCH_HEARTBEAT.touch()
+        cmd += ["--heartbeat", str(WATCH_HEARTBEAT), "--idle-timeout", str(idle_timeout)]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # run the cleanup below
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
+    try:
+        for line in proc.stdout:
+            apps = _meeting_apps(json.loads(line)["inputs"], current())
+            tmp = WATCH_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"pid": os.getpid(), "meeting": bool(apps), "apps": apps}, ensure_ascii=False))
+            tmp.replace(WATCH_FILE)
+    finally:
+        WATCH_FILE.unlink(missing_ok=True)
+        proc.terminate()
+        proc.wait()
 
 
 # MARK: start / stop

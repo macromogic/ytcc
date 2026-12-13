@@ -332,6 +332,19 @@ def record_detect() -> None:
         raise click.ClickException(str(exc)) from exc
 
 
+@record.command(name="watch")
+@click.option(
+    "--idle-timeout", type=int, default=0, metavar="SECONDS",
+    help="Exit once nobody has touched the heartbeat file for this long  [default: never]",
+)
+def record_watch(idle_timeout: int) -> None:
+    """Keep a JSON file of apps using the microphone up to date (for the Raycast menu bar)."""
+    try:
+        recorder.watch(idle_timeout)
+    except recorder.RecorderError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @record.command(name="process", hidden=True)
 @click.argument("rec_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
 def record_process(rec_dir: Path) -> None:

@@ -72,6 +72,7 @@ ytcc record start --title "Weekly sync"   # microphone + call audio
 ytcc record stop                          # saves, then transcribes in the background
 ytcc record status                        # JSON: current recording
 ytcc record detect                        # JSON: apps using the microphone
+ytcc record watch                         # keeps ~/.local/state/ytcc/detect.json up to date
 ```
 
 Recordings go to `~/Meetings/<date>_<time>_<title>/` (`--dir` or `$YTCC_MEETINGS_DIR` to change): `me.m4a` from the microphone, `others.m4a` with everything the Mac plays, `recording.json`, and `transcript/` once `ytcc meeting` has run. A notification says when the transcript is ready. `start --summarize` also writes a summary; `--echo-cancel` removes speaker sound from the microphone track when you are not using headphones.
@@ -82,7 +83,7 @@ The first recording asks for Microphone and System Audio Recording permission fo
 
 #### Raycast
 
-`raycast/` is a Raycast extension with a menu bar item (recording time, start/stop; every 10 s it checks whether an app is using the microphone and then shows “Record?” and sends a notification) and Start/Stop Meeting Recording commands. To install it locally:
+`raycast/` is a Raycast extension with a menu bar item (recording time, start/stop; shows “Record?” and sends a notification when an app starts using the microphone) and Start/Stop Meeting Recording commands. The menu bar refreshes every 10 s by reading ytcc's state files, not by running ytcc: it starts `ytcc record watch` in the background, which listens for Core Audio changes and rewrites `detect.json` only when they happen, and exits by itself 15 min after the menu bar item stops reading it. (Polling `ytcc record detect` instead cost coreaudiod about 0.3 s of CPU per call.) To install it locally:
 
 ```bash
 cd raycast

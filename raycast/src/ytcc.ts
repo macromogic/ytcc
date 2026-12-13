@@ -1,5 +1,6 @@
 import { LaunchType, LocalStorage, getPreferenceValues, launchCommand } from "@raycast/api";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { readFile, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -24,7 +25,7 @@ export interface Status {
 
 export interface Detection {
   meeting: boolean;
-  recording: boolean;
+  recording?: boolean;
   apps: { bundle_id: string; pid: number; name: string }[];
 }
 
@@ -33,11 +34,12 @@ export const prefs = () => getPreferenceValues<Prefs>();
 // Raycast starts commands with a minimal PATH, while ytcc needs ffmpeg,
 // swiftc and claude from the user's environment. Ask the login shell once
 // and cache the answer.
-const ENV_KEY = "shell-env-v1";
+const ENV_KEY = "shell-env-v2";
 
 interface ShellEnv {
   path: string;
   ytcc: string;
+  stateHome: string; // $XDG_STATE_HOME, often empty
 }
 
 async function shellEnv(): Promise<ShellEnv> {
@@ -47,26 +49,31 @@ async function shellEnv(): Promise<ShellEnv> {
   const shell = process.env.SHELL || "/bin/zsh";
   const { stdout } = await execFileAsync(
     shell,
-    ["-lic", 'printf "\\n__ytcc_env__\\n%s\\n%s\\n" "$PATH" "$(command -v ytcc)"'],
+    ["-lic", 'printf "\\n__ytcc_env__\\n%s\\n%s\\n%s\\n" "$PATH" "$(command -v ytcc)" "$XDG_STATE_HOME"'],
     { timeout: 30_000 },
   );
-  const [path = "", ytcc = ""] = (stdout.split("__ytcc_env__\n")[1] ?? "").split("\n");
-  const env = { path, ytcc };
+  const [path = "", ytcc = "", stateHome = ""] = (stdout.split("__ytcc_env__\n")[1] ?? "").split("\n");
+  const env = { path, ytcc, stateHome };
   if (env.path) await LocalStorage.setItem(ENV_KEY, JSON.stringify(env));
   return env;
 }
+
+async function ytccCommand(env: ShellEnv): Promise<string> {
+  const command = prefs().ytccPath?.trim() || env.ytcc;
+  if (!command) throw new Error("ytcc not found in your login shell; set the “ytcc command” preference.");
+  return command;
+}
+
+const childEnv = (env: ShellEnv) => ({ ...process.env, PATH: env.path || process.env.PATH });
 
 /** Run ytcc and return its stdout; errors carry ytcc's own message. */
 export async function ytcc(args: string[], timeoutMs = 180_000): Promise<string> {
   for (let attempt = 0; ; attempt++) {
     const env = await shellEnv();
-    const command = prefs().ytccPath?.trim() || env.ytcc;
-    if (!command) {
-      throw new Error("ytcc not found in your login shell; set the “ytcc command” preference.");
-    }
+    const command = await ytccCommand(env);
     try {
       const { stdout } = await execFileAsync(command, args, {
-        env: { ...process.env, PATH: env.path || process.env.PATH },
+        env: childEnv(env),
         timeout: timeoutMs,
       });
       return stdout;
@@ -82,8 +89,73 @@ export async function ytcc(args: string[], timeoutMs = 180_000): Promise<string>
   }
 }
 
-export const status = async () => JSON.parse(await ytcc(["record", "status"])) as Status;
-export const detect = async () => JSON.parse(await ytcc(["record", "detect"])) as Detection;
+// The menu bar refreshes every 10 s, so it reads ytcc's state files instead
+// of starting ytcc. Each `ytcc record detect` makes coreaudiod spend ~0.3 s
+// of CPU on a new client; `ytcc record watch` is one long-lived client that
+// rewrites detect.json only when something changes.
+
+async function stateDir(): Promise<string> {
+  const { stateHome } = await shellEnv();
+  return join(stateHome || join(homedir(), ".local", "state"), "ytcc");
+}
+
+async function readJSON<T>(path: string): Promise<T | undefined> {
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Same as `ytcc record status`, read from recording.json. */
+export async function status(): Promise<Status> {
+  const rec = await readJSON<Status & { pid: number }>(join(await stateDir(), "recording.json"));
+  if (!rec) return { recording: false };
+  const recording = alive(rec.pid);
+  const started = new Date(rec.started_at ?? Date.now()).getTime(); // local time, as ytcc writes it
+  return {
+    ...rec,
+    recording,
+    elapsed_sec: Math.round((Date.now() - started) / 1000),
+    ...(recording ? {} : { error: "The recorder stopped unexpectedly; `ytcc record stop` saves what was recorded." }),
+  };
+}
+
+/** Apps using the microphone, from the watcher; starts one when none is running. */
+export async function detect(): Promise<Detection> {
+  const dir = await stateDir();
+  const heartbeat = join(dir, "detect.heartbeat");
+  const now = new Date();
+  await utimes(heartbeat, now, now).catch(() => writeFile(heartbeat, "").catch(() => undefined));
+  const watched = await readJSON<Detection & { pid: number }>(join(dir, "detect.json"));
+  if (watched && alive(watched.pid)) return watched;
+  await startWatcher();
+  return JSON.parse(await ytcc(["record", "detect"])) as Detection; // until the watcher is up
+}
+
+async function startWatcher(): Promise<void> {
+  const env = await shellEnv();
+  // Its own session, so it outlives this command; it exits by itself once
+  // the heartbeat above is 15 min old (menu bar item disabled). A second
+  // watcher started by a race exits at once.
+  const child = spawn(await ytccCommand(env), ["record", "watch", "--idle-timeout", "900"], {
+    detached: true,
+    stdio: "ignore",
+    env: childEnv(env),
+  });
+  child.on("error", () => undefined);
+  child.unref();
+}
 
 export async function startRecording(title?: string): Promise<void> {
   const p = prefs();

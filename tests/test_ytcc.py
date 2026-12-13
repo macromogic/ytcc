@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 
@@ -316,3 +317,45 @@ def test_detect_ignores_background_speech_services(monkeypatch):
     )
     result = recorder.detect()
     assert [app["name"] for app in result["apps"]] == ["Zoom"]
+
+
+def test_watch_writes_filtered_apps_and_cleans_up(monkeypatch, tmp_path):
+    from ytcc import recorder
+
+    watch_file, seen = tmp_path / "detect.json", tmp_path / "seen.json"
+    lines = [
+        {"inputs": [{"pid": 101, "bundle_id": "com.apple.CoreSpeech"}, {"pid": 102, "bundle_id": "us.zoom.xos"}]},
+    ]
+    fake = tmp_path / "ytcc-rec"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"echo '{json.dumps(lines[0])}'\n"
+        f"while [ ! -f '{watch_file}' ]; do sleep 0.05; done\n"
+        f"cp '{watch_file}' '{seen}'\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(recorder, "helper", lambda: fake)
+    monkeypatch.setattr(recorder, "current", lambda: None)
+    monkeypatch.setattr(recorder, "WATCH_FILE", watch_file)
+    monkeypatch.setattr(recorder, "WATCH_LOCK", tmp_path / "watch.lock")
+    monkeypatch.setattr(recorder.signal, "signal", lambda *a: None)
+
+    recorder.watch()
+
+    written = json.loads(seen.read_text())
+    assert written["pid"] == os.getpid()
+    assert [app["name"] for app in written["apps"]] == ["Zoom"] and written["meeting"]
+    assert not watch_file.exists()  # removed once the helper exits
+
+
+def test_watch_returns_when_another_watcher_holds_the_lock(monkeypatch, tmp_path):
+    import fcntl
+
+    from ytcc import recorder
+
+    lock = tmp_path / "watch.lock"
+    held = lock.open("w")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    monkeypatch.setattr(recorder, "WATCH_LOCK", lock)
+    monkeypatch.setattr(recorder, "helper", lambda: pytest.fail("started a second watcher"))
+    recorder.watch()
